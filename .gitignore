@@ -1,5 +1,0 @@
-pacman-neon
-src/*.o
-build/
-.DS_Store
-*.bmp

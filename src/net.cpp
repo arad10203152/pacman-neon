@@ -164,6 +164,9 @@ std::vector<uint8_t> makeStatePacket(const StateView& state) {
         w.u8(g.state);
         w.u8(g.flags);
         w.u8(g.dir);
+        w.u8(g.playerId < 0 ? 255 : static_cast<uint8_t>(g.playerId));
+        w.u8(static_cast<uint8_t>(g.color));
+        w.str(g.name);
         w.f32(g.x);
         w.f32(g.y);
     }
@@ -208,6 +211,7 @@ bool parseState(Reader& r, StateView& state) {
         p.flags = r.u8();
         p.alive = (p.flags & 1) != 0;
         p.invuln = (p.flags & 2) != 0;
+        p.ghost = (p.flags & 4) != 0;
         p.dir = r.u8();
         p.x = r.f32();
         p.y = r.f32();
@@ -221,7 +225,12 @@ bool parseState(Reader& r, StateView& state) {
         g.state = r.u8();
         g.flags = r.u8();
         g.frightened = (g.flags & 1) != 0;
+        g.human = (g.flags & 2) != 0;
         g.dir = r.u8();
+        int pid = r.u8();
+        g.playerId = pid == 255 ? -1 : pid;
+        g.color = r.u8();
+        g.name = r.str();
         g.x = r.f32();
         g.y = r.f32();
         state.ghosts.push_back(g);
@@ -390,24 +399,57 @@ std::string localAddress() {
     struct ifaddrs* interfaces = nullptr;
     std::string fallback = "127.0.0.1";
     if (getifaddrs(&interfaces) != 0) return fallback;
-    std::string found;
+
+    // Pick the interface a friend on the same Wi-Fi is most likely to reach.
+    // en0 is the primary Wi-Fi/Ethernet interface on macOS; Linux typically
+    // uses eth*/wlan*. Virtual machine, VPN and discovery-only interfaces are
+    // deliberately ranked below physical LAN interfaces.
+    std::string best;
+    int bestScore = -1;
     for (struct ifaddrs* it = interfaces; it; it = it->ifa_next) {
         if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
         if (!(it->ifa_flags & IFF_UP) || (it->ifa_flags & IFF_LOOPBACK)) continue;
-        const char* name = it->ifa_name;
-        if (name && (std::strncmp(name, "utun", 4) == 0 ||
-                     std::strncmp(name, "awdl", 4) == 0 ||
-                     std::strncmp(name, "llw", 3) == 0))
+        const char* name = it->ifa_name ? it->ifa_name : "";
+        if (std::strncmp(name, "utun", 4) == 0 ||
+            std::strncmp(name, "awdl", 4) == 0 ||
+            std::strncmp(name, "llw", 3) == 0 ||
+            std::strncmp(name, "lo", 2) == 0 ||
+            std::strncmp(name, "gif", 3) == 0 ||
+            std::strncmp(name, "stf", 3) == 0 ||
+            std::strncmp(name, "tun", 3) == 0 ||
+            std::strncmp(name, "tap", 3) == 0 ||
+            std::strncmp(name, "bridge", 6) == 0 ||
+            std::strncmp(name, "vmnet", 5) == 0 ||
+            std::strncmp(name, "vmenet", 6) == 0 ||
+            std::strncmp(name, "vboxnet", 7) == 0 ||
+            std::strncmp(name, "docker", 6) == 0 ||
+            std::strncmp(name, "ap", 2) == 0 ||
+            std::strncmp(name, "pdp_ip", 6) == 0)
             continue;
+
+        int score = 10;
+        if (std::strcmp(name, "en0") == 0) score = 100;
+        else if (std::strncmp(name, "en", 2) == 0) score = 90;
+        else if (std::strncmp(name, "wlan", 4) == 0 ||
+                 std::strncmp(name, "wlp", 3) == 0 ||
+                 std::strncmp(name, "wl", 2) == 0 ||
+                 std::strncmp(name, "wifi", 4) == 0) score = 80;
+        else if (std::strncmp(name, "eth", 3) == 0) score = 75;
+
         char buffer[INET_ADDRSTRLEN] = {0};
         auto* addr = reinterpret_cast<struct sockaddr_in*>(it->ifa_addr);
-        if (inet_ntop(AF_INET, &addr->sin_addr, buffer, sizeof(buffer))) {
-            found = buffer;
-            break;
+        if (!inet_ntop(AF_INET, &addr->sin_addr, buffer, sizeof(buffer)))
+            continue;
+        if (std::strncmp(buffer, "169.254.", 8) == 0 ||
+            std::strcmp(buffer, "0.0.0.0") == 0)
+            continue;
+        if (score > bestScore) {
+            bestScore = score;
+            best = buffer;
         }
     }
     freeifaddrs(interfaces);
-    return found.empty() ? fallback : found;
+    return best.empty() ? fallback : best;
 }
 
 std::vector<ServerInfo> discoverServers(float timeoutSeconds) {
@@ -720,6 +762,7 @@ void NetClient::handlePacket(const std::vector<uint8_t>& packet) {
                 result.name = r.str();
                 result.score = r.u16();
                 result.color = r.u8();
+                result.ghost = r.u8() != 0;
                 end.results.push_back(result);
             }
             std::lock_guard<std::mutex> lock(modelMutex_);
@@ -1051,7 +1094,8 @@ void GameServer::processMessage(Client& client, const std::vector<uint8_t>& pack
         case MSG_CONFIG: {
             if (!client.host || game_) break;
             Mode mode = static_cast<Mode>(r.u8());
-            if (mode == Mode::Coop || mode == Mode::Competitive) {
+            if (mode == Mode::Coop || mode == Mode::Competitive ||
+                mode == Mode::GhostTag) {
                 mode_ = mode;
                 broadcastLobby();
             }
@@ -1140,6 +1184,10 @@ void GameServer::startGame(Client&) {
         ++index;
     }
     if (roster.empty()) return;
+    if (mode_ == Mode::GhostTag && roster.size() < 2) {
+        broadcastChat("SYSTEM", "GHOST TAG NEEDS AT LEAST 2 PLAYERS", 0);
+        return;
+    }
     std::random_device device;
     uint32_t seed = static_cast<uint32_t>(device()) ^
                     static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -1188,6 +1236,7 @@ void GameServer::sendEnd() {
         result.name = player.name;
         result.score = player.score;
         result.color = player.color;
+        result.ghost = player.isGhost;
         end.results.push_back(result);
     }
     Writer w(MSG_END);
@@ -1199,6 +1248,7 @@ void GameServer::sendEnd() {
         w.str(result.name);
         w.u16(result.score);
         w.u8(static_cast<uint8_t>(result.color));
+        w.u8(result.ghost ? 1 : 0);
     }
     broadcast(w.framed());
     broadcastSystem("ROUND OVER");

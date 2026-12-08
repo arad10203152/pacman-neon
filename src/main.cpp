@@ -10,6 +10,8 @@
 #include <chrono>
 #include <cmath>
 #include <cctype>
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -21,6 +23,75 @@
 #include <vector>
 
 namespace {
+volatile std::sig_atomic_t gServerStop = 0;
+
+void handleServerSignal(int) { gServerStop = 1; }
+
+void printUsage(const char* exe) {
+    std::printf(
+        "PAC-MAN // NEON NETWORK\n"
+        "  %s                         Launch the graphical game\n"
+        "  %s --server [options]      Run a headless dedicated server\n\n"
+        "Server options:\n"
+        "  --port N                   TCP port (default %d, auto-increments if busy)\n"
+        "  --name \"ROOM NAME\"         Lobby name (max 20 characters)\n"
+        "  --max N                    Player slots, 1-4 (default 4)\n"
+        "  --help                     Show this help\n\n"
+        "The first player who joins a dedicated server becomes its host.\n",
+        exe, exe, kDefaultPort);
+}
+
+int runDedicatedServer(int argc, char** argv) {
+    int port = kDefaultPort;
+    int maxPlayers = kMaxPlayers;
+    std::string name = "NEON ARCADE SERVER";
+    for (int i = 2; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            printUsage(argv[0]);
+            return 0;
+        }
+        if (arg == "--port" && i + 1 < argc) {
+            port = std::atoi(argv[++i]);
+        } else if (arg == "--name" && i + 1 < argc) {
+            name = argv[++i];
+        } else if (arg == "--max" && i + 1 < argc) {
+            maxPlayers = std::atoi(argv[++i]);
+        } else {
+            std::fprintf(stderr, "Unknown server option: %s\n", arg.c_str());
+            printUsage(argv[0]);
+            return 2;
+        }
+    }
+    if (port < 1 || port > 65535) {
+        std::fprintf(stderr, "Invalid TCP port: %d\n", port);
+        return 2;
+    }
+    std::signal(SIGINT, handleServerSignal);
+    std::signal(SIGTERM, handleServerSignal);
+
+    GameServer server;
+    std::string error;
+    if (!server.start(port, maxPlayers, name, &error)) {
+        std::fprintf(stderr, "Could not start server: %s\n", error.c_str());
+        return 1;
+    }
+    std::printf("PAC-MAN // NEON NETWORK dedicated server\n");
+    std::printf("  room:  %s\n", name.c_str());
+    std::printf("  LAN:   %s\n", server.address().c_str());
+    std::printf("  local: 127.0.0.1:%d\n", server.port());
+    std::printf("  TCP %d, UDP discovery %d, max %d players\n",
+                server.port(), kDiscoveryPort, maxPlayers);
+    std::printf("First player to join becomes host. Press Ctrl+C to stop.\n");
+    std::fflush(stdout);
+
+    while (!gServerStop)
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    std::printf("Stopping server...\n");
+    server.stop();
+    return 0;
+}
+
 constexpr float kTile = 22.0f;
 constexpr float kMazeX = 90.0f;
 constexpr float kMazeY = 106.0f;
@@ -35,6 +106,14 @@ struct Rect {
 SDL_Color dim(SDL_Color color, int alpha) {
     color.a = static_cast<Uint8>(std::clamp(alpha, 0, 255));
     return color;
+}
+
+Mode nextMode(Mode mode) {
+    switch (mode) {
+        case Mode::Coop: return Mode::Competitive;
+        case Mode::Competitive: return Mode::GhostTag;
+        default: return Mode::Coop;
+    }
 }
 
 std::string upper(std::string text) {
@@ -122,6 +201,7 @@ private:
     std::string joinHost_;
     int joinPort_ = kDefaultPort;
     bool waitingStart_ = false;
+    float startRequestAt_ = -1.0f;
 
     LobbyView lobby_;
     StateView state_;
@@ -157,6 +237,9 @@ private:
     bool autoStartSent_ = false;
     int autoStartFrame_ = 45;
     bool autoJoin_ = false;
+    Mode autoMode_ = Mode::Coop;
+    bool autoModeRequested_ = false;
+    bool autoModeSet_ = false;
 
     bool init();
     void saveScreenshot(const std::string& path);
@@ -231,6 +314,16 @@ bool App::init() {
     autoHost_ = std::getenv("PACMAN_AUTOHOST") != nullptr;
     autoStart_ = std::getenv("PACMAN_AUTOSTART") != nullptr;
     autoJoin_ = std::getenv("PACMAN_AUTOJOIN") != nullptr;
+    if (const char* modeEnv = std::getenv("PACMAN_AUTOMODE")) {
+        std::string value = modeEnv;
+        if (value == "ghost" || value == "ghosttag") {
+            autoMode_ = Mode::GhostTag;
+            autoModeRequested_ = true;
+        } else if (value == "competitive") {
+            autoMode_ = Mode::Competitive;
+            autoModeRequested_ = true;
+        }
+    }
     const char* startFrameEnv = std::getenv("PACMAN_AUTOSTART_FRAME");
     if (startFrameEnv) autoStartFrame_ = std::max(2, std::atoi(startFrameEnv));
     Uint32 windowFlags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
@@ -335,6 +428,7 @@ void App::connectToServer(const std::string& host, int port) {
     chatActive_ = false;
     paused_ = false;
     waitingStart_ = false;
+    startRequestAt_ = -1.0f;
     field_ = Field::None;
     phase_ = Phase::Lobby;
     chatLog_.push_back(ChatView{"SYSTEM", "CONNECTED. SHARE THE ROOM ADDRESS.", 1});
@@ -352,6 +446,7 @@ void App::leaveToMenu() {
     chatActive_ = false;
     paused_ = false;
     waitingStart_ = false;
+    startRequestAt_ = -1.0f;
     hasState_ = false;
     state_ = StateView{};
     lobby_ = LobbyView{};
@@ -491,6 +586,11 @@ void App::update(float dt) {
     shake_ = std::max(0.0f, shake_ - dt * 22.0f);
     flash_ = std::max(0.0f, flash_ - dt * 1.8f);
     bannerTimer_ = std::max(0.0f, bannerTimer_ - dt);
+    if (waitingStart_ && startRequestAt_ >= 0.0f &&
+        time_ - startRequestAt_ > 2.2f) {
+        waitingStart_ = false;
+        startRequestAt_ = -1.0f;
+    }
     for (Particle& particle : particles_) {
         particle.life -= dt;
         particle.x += particle.vx * dt;
@@ -562,9 +662,15 @@ void App::loop() {
                 connectToServer(info.host, info.port);
             }
         }
+        if (autoModeRequested_ && !autoModeSet_ && phase_ == Phase::Lobby &&
+            isHost_ && frameCount_ > 20) {
+            client_.sendConfig(autoMode_);
+            autoModeSet_ = true;
+        }
         if (autoStart_ && phase_ == Phase::Lobby && !autoStartSent_ && frameCount_ > autoStartFrame_) {
             client_.sendStart();
             waitingStart_ = true;
+            startRequestAt_ = time_;
             autoStartSent_ = true;
         }
         render();
@@ -729,7 +835,7 @@ void App::handleKeyDown(const SDL_KeyboardEvent& key) {
                 field_ = Field::Chat;
                 chatInput_.clear();
             } else if (code == SDLK_m && isHost_ && !waitingStart_) {
-                client_.sendConfig(lobby_.mode == Mode::Coop ? Mode::Competitive : Mode::Coop);
+                client_.sendConfig(nextMode(lobby_.mode));
             } else if (code == SDLK_r && !isHost_ && !spectator_) {
                 bool ready = false;
                 for (const LobbyPlayerView& p : lobby_.players)
@@ -739,6 +845,7 @@ void App::handleKeyDown(const SDL_KeyboardEvent& key) {
                        isHost_ && !waitingStart_) {
                 client_.sendStart();
                 waitingStart_ = true;
+                startRequestAt_ = time_;
             }
             break;
         case Phase::Playing: {
@@ -765,6 +872,7 @@ void App::handleKeyDown(const SDL_KeyboardEvent& key) {
                 isHost_ && !waitingStart_) {
                 client_.sendStart();
                 waitingStart_ = true;
+                startRequestAt_ = time_;
             }
             break;
         case Phase::Error:
@@ -844,10 +952,11 @@ void App::handleClick(float x, float y) {
         Rect ready{320, 812, 280, 54};
         Rect leave{1040, 812, 300, 54};
         if (modeButton.contains(x, y) && isHost_ && !waitingStart_) {
-            client_.sendConfig(lobby_.mode == Mode::Coop ? Mode::Competitive : Mode::Coop);
+            client_.sendConfig(nextMode(lobby_.mode));
         } else if (start.contains(x, y) && isHost_ && !waitingStart_) {
             client_.sendStart();
             waitingStart_ = true;
+            startRequestAt_ = time_;
         } else if (ready.contains(x, y) && !isHost_ && !spectator_) {
             bool isReady = false;
             for (const LobbyPlayerView& p : lobby_.players)
@@ -862,6 +971,7 @@ void App::handleClick(float x, float y) {
         if (again.contains(x, y) && isHost_ && !waitingStart_) {
             client_.sendStart();
             waitingStart_ = true;
+            startRequestAt_ = time_;
         } else if (leave.contains(x, y)) {
             leaveToMenu();
         }
@@ -904,7 +1014,7 @@ void App::drawMenu() {
     renderer_.textCentered(Renderer::W / 2.0f, 62, "PAC-MAN", 16, yellow, true, 7.0f);
     renderer_.textCentered(Renderer::W / 2.0f, 215, "NEON NETWORK", 4, cyan, true, 3.0f);
     renderer_.textCentered(Renderer::W / 2.0f, 258,
-                           "LOCAL ARCADE // CO-OP + COMPETITIVE // UP TO 4 PLAYERS",
+                           "LOCAL ARCADE // CO-OP + COMPETITIVE + GHOST TAG // UP TO 4 PLAYERS",
                            2, rgba(190, 215, 255, 210));
 
     renderer_.panel(170, 300, 470, 360, cyan);
@@ -935,7 +1045,7 @@ void App::drawMenu() {
     renderer_.text(735, 382, "HOST A ROOM ON THIS MACHINE", 2, rgba(225, 235, 255, 230));
     renderer_.text(735, 416, "FRIENDS JOIN BY AUTO-DISCOVERY", 2, rgba(225, 235, 255, 230));
     renderer_.text(735, 450, "OR TYPE THE ROOM ADDRESS", 2, rgba(225, 235, 255, 230));
-    renderer_.text(735, 484, "NO ACCOUNTS. NO INTERNET NEEDED.", 2, cyan);
+    renderer_.text(735, 484, "NO ACCOUNTS. LAN OR INTERNET.", 2, cyan);
     renderer_.text(735, 518, "ARROWS / WASD TO MOVE", 2, rgba(160, 190, 220, 200));
     float ghostY = 586;
     for (int i = 0; i < 4; ++i) {
@@ -1029,7 +1139,7 @@ void App::drawJoin() {
                                  std::to_string(info.maxPlayers) + " PLAYERS";
             renderer_.text(card.x + 500, card.y + 22, status, 2,
                            rgba(225, 235, 255, 230));
-            std::string mode = info.mode == Mode::Coop ? "CO-OP" : "COMPETITIVE";
+            std::string mode = modeName(info.mode);
             renderer_.text(card.x + 500, card.y + 56,
                            mode + (info.playing ? " // IN PROGRESS" : " // LOBBY"), 2,
                            info.playing ? rgba(255, 170, 90, 230) : rgba(100, 255, 160, 230));
@@ -1137,15 +1247,22 @@ void App::drawLobby() {
                    modeButton.x + modeButton.w, modeButton.y + modeButton.h,
                    magenta, 2.0f);
     renderer_.text(modeButton.x + 18, modeButton.y + 16,
-                   lobby_.mode == Mode::Coop ? "CO-OP" : "COMPETITIVE", 3, magenta);
+                   modeName(lobby_.mode), 3, magenta);
     renderer_.text(modeButton.x + 300, modeButton.y + 20,
                    isHost_ ? "M TO CHANGE" : "HOST CHOOSES", 1,
                    rgba(180, 200, 225, 200));
-    renderer_.text(790, 340,
-                   lobby_.mode == Mode::Coop
-                       ? "SHARED LIVES. SHARED PELLETS. WORK TOGETHER."
-                       : "PRIVATE LIVES. RACE FOR PELLETS. LAST PAC STANDING.",
-                   1, rgba(215, 230, 250, 220));
+    std::string modeHint;
+    if (lobby_.mode == Mode::Coop)
+        modeHint = "SHARED LIVES. SHARED PELLETS. WORK TOGETHER.";
+    else if (lobby_.mode == Mode::Competitive)
+        modeHint = "PRIVATE LIVES. RACE FOR PELLETS. LAST PAC STANDING.";
+    else
+        modeHint = "1 PAC-MAN VS UP TO 3 GHOSTS. HUNT OR CLEAR THE MAZE.";
+    renderer_.text(790, 340, modeHint, 1, rgba(215, 230, 250, 220));
+    if (lobby_.mode == Mode::GhostTag && lobby_.players.size() < 2) {
+        renderer_.text(790, 362, "NEEDS AT LEAST 2 PLAYERS", 1,
+                       rgba(255, 170, 90, 230));
+    }
     renderer_.text(790, 380, "ROOM ADDRESS", 2, cyan);
     renderer_.text(790, 410,
                    lobby_.address.empty() ? serverAddress_ : lobby_.address,
@@ -1213,8 +1330,7 @@ void App::drawChatHistory(float x, float y, float width, int maxLines, int scale
 void App::drawHeader() {
     renderer_.text(90, 24, "PAC-MAN", 4, rgba(255, 213, 74, 255), true, 2.0f);
     renderer_.text(92, 68, "NEON NETWORK", 1, rgba(90, 229, 255, 220));
-    std::string mode = state_.mode == Mode::Coop ? "CO-OP" : "COMPETITIVE";
-    renderer_.text(1010, 30, mode, 2, rgba(90, 229, 255, 255));
+    renderer_.text(1010, 30, modeName(state_.mode), 2, rgba(90, 229, 255, 255));
     renderer_.text(1010, 64, "LEVEL " + std::to_string(state_.level), 2,
                    rgba(255, 213, 74, 255));
     renderer_.text(1210, 30, spectator_ ? "SPECTATOR" : "LAN", 2,
@@ -1273,10 +1389,20 @@ void App::drawPlaying() {
         float py = my + (ghost.y + 0.5f) * kTile;
         bool flash = ghost.frightened && state_.frightCs < 200 &&
                      static_cast<int>(time_ * 8) % 2 == 0;
+        SDL_Color ghostBody = ghost.human ? playerColor(ghost.color)
+                                          : ghostColor(ghost.index);
         renderer_.drawGhost(px, py, kTile * 0.43f, ghost.index,
-                            ghost.dir, ghost.frightened, ghost.state, time_, flash);
+                            ghost.dir, ghost.frightened, ghost.state, time_, flash,
+                            1.0f, ghostBody);
+        if (ghost.human) {
+            std::string label = upper(ghost.name);
+            if (ghost.playerId == myId_) label = "YOU";
+            renderer_.textCentered(px, py - kTile * 0.8f, label, 1,
+                                   playerColor(ghost.color), true, 1.0f);
+        }
     }
     for (const PlayerView& player : state_.players) {
+        if (player.ghost) continue;
         float px = mx + (player.x + 0.5f) * kTile;
         float py = my + (player.y + 0.5f) * kTile;
         float alpha = 1.0f;
@@ -1290,26 +1416,43 @@ void App::drawPlaying() {
 
     // Scoreboard.
     renderer_.text(790, 112, "SCOREBOARD", 3, cyan, true, 1.5f);
+    const bool denseRows = state_.players.size() >= 4;
+    const float rowHeight = denseRows ? 64.0f : 74.0f;
+    const float rowStep = denseRows ? 76.0f : 88.0f;
     for (size_t i = 0; i < state_.players.size() && i < 4; ++i) {
         const PlayerView& p = state_.players[i];
-        float y = 166.0f + i * 88.0f;
+        float y = 166.0f + i * rowStep;
         SDL_Color color = playerColor(p.color);
-        renderer_.rect(786, y, 558, 74, rgba(8, 16, 34, 190));
-        renderer_.drawPacman(816, y + 37, 14, static_cast<uint8_t>(Dir::Right),
-                             color, time_ + i);
+        renderer_.rect(786, y, 558, rowHeight, rgba(8, 16, 34, 190));
+        const float iconY = y + rowHeight * 0.5f;
+        if (p.ghost) {
+            renderer_.drawGhost(816, iconY, 14, 0, static_cast<uint8_t>(Dir::Right),
+                                false, GHOST_ACTIVE, time_ + i, false, 1.0f, color);
+        } else {
+            renderer_.drawPacman(816, iconY, 14, static_cast<uint8_t>(Dir::Right),
+                                 color, time_ + i);
+        }
         renderer_.text(842, y + 9, upper(p.name), 2, color);
         renderer_.text(1120, y + 9, std::to_string(p.score), 3,
                        rgba(255, 255, 255, 240));
         if (state_.mode == Mode::Competitive) {
             renderer_.text(842, y + 39, "LIVES", 1, rgba(150, 175, 205, 200));
             drawLives(900, y + 45, p.lives, color);
+        } else if (state_.mode == Mode::GhostTag) {
+            renderer_.text(842, y + 39, p.ghost ? "GHOST" : "PAC-MAN", 1,
+                           p.ghost ? rgba(255, 150, 200, 220)
+                                   : rgba(255, 220, 120, 230));
         }
         if (!p.alive) renderer_.text(1120, y + 44, "OUT", 1, rgba(255, 100, 130, 220));
     }
 
-    float infoY = 166.0f + std::min<int>(4, static_cast<int>(state_.players.size())) * 88.0f + 6.0f;
-    if (state_.mode == Mode::Coop && infoY < 500.0f) {
-        renderer_.text(790, infoY, "SHARED LIVES", 1, rgba(150, 175, 205, 200));
+    float infoY = 166.0f + std::min<int>(4, static_cast<int>(state_.players.size())) *
+                                 rowStep + 6.0f;
+    if ((state_.mode == Mode::Coop || state_.mode == Mode::GhostTag) &&
+        infoY < 500.0f) {
+        renderer_.text(790, infoY, state_.mode == Mode::GhostTag ? "PAC-MAN LIVES"
+                                                                : "SHARED LIVES",
+                       1, rgba(150, 175, 205, 200));
         drawLives(955, infoY + 7, state_.sharedLives, yellow);
         infoY += 34.0f;
     }
@@ -1328,8 +1471,7 @@ void App::drawPlaying() {
     }
 
     renderer_.text(790, 522, "MODE", 1, rgba(150, 175, 205, 200));
-    renderer_.text(860, 516, state_.mode == Mode::Coop ? "CO-OP" : "COMPETITIVE", 2,
-                   cyan);
+    renderer_.text(860, 516, modeName(state_.mode), 2, cyan);
     renderer_.text(790, 552, "LEVEL", 1, rgba(150, 175, 205, 200));
     renderer_.text(860, 546, std::to_string(state_.level), 2, yellow);
     renderer_.text(790, 582, "POWER", 1, rgba(150, 175, 205, 200));
@@ -1387,15 +1529,20 @@ void App::drawResults() {
     std::string winner = end_.winner.empty() ? "THE GHOSTS WIN" : upper(end_.winner) + " WINS";
     renderer_.textCentered(720, 215, winner, 5, yellow, true, 3.0f);
     renderer_.textCentered(720, 282,
-                           end_.mode == Mode::Coop ? "CO-OP RUN" : "COMPETITIVE RUN",
+                           std::string(modeName(end_.mode)) + " RUN",
                            2, rgba(180, 210, 240, 220));
     for (size_t i = 0; i < end_.results.size() && i < 4; ++i) {
         const EndResult& result = end_.results[i];
         float y = 340.0f + i * 70.0f;
         SDL_Color color = playerColor(result.color);
         renderer_.rect(350, y, 740, 56, rgba(8, 16, 34, 200));
-        renderer_.drawPacman(382, y + 28, 14, static_cast<uint8_t>(Dir::Right),
-                             color, time_ + i);
+        if (result.ghost) {
+            renderer_.drawGhost(382, y + 28, 14, 0, static_cast<uint8_t>(Dir::Right),
+                                false, GHOST_ACTIVE, time_ + i, false, 1.0f, color);
+        } else {
+            renderer_.drawPacman(382, y + 28, 14, static_cast<uint8_t>(Dir::Right),
+                                 color, time_ + i);
+        }
         renderer_.text(414, y + 12, upper(result.name), 3, color);
         renderer_.text(940, y + 12, std::to_string(result.score), 3,
                        rgba(255, 255, 255, 240));
@@ -1465,8 +1612,18 @@ int App::run() {
 }
 
 int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
+    if (argc > 1 && std::strcmp(argv[1], "--server") == 0)
+        return runDedicatedServer(argc, argv);
+    if (argc > 1 && (std::strcmp(argv[1], "--help") == 0 ||
+                     std::strcmp(argv[1], "-h") == 0)) {
+        printUsage(argv[0]);
+        return 0;
+    }
+    if (argc > 1) {
+        std::fprintf(stderr, "Unknown option: %s\n", argv[1]);
+        printUsage(argv[0]);
+        return 2;
+    }
     App app;
     return app.run();
 }

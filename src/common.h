@@ -49,7 +49,15 @@ struct Vec2 {
     float y = 0.0f;
 };
 
-enum class Mode : uint8_t { Coop = 0, Competitive = 1 };
+enum class Mode : uint8_t { Coop = 0, Competitive = 1, GhostTag = 2 };
+
+inline const char* modeName(Mode mode) {
+    switch (mode) {
+        case Mode::Competitive: return "COMPETITIVE";
+        case Mode::GhostTag: return "GHOST TAG";
+        default: return "CO-OP";
+    }
+}
 
 enum class GameStatus : uint8_t { Playing = 0, Over = 1 };
 
@@ -86,21 +94,26 @@ struct PlayerView {
     uint16_t score = 0;
     uint8_t lives = 0;
     uint8_t dir = 0;
-    uint8_t flags = 0;  // bit0 alive, bit1 invulnerable
+    uint8_t flags = 0;  // bit0 alive, bit1 invulnerable, bit2 ghost player
     float x = 0.0f;
     float y = 0.0f;
     bool alive = true;
     bool invuln = false;
+    bool ghost = false;
 };
 
 struct GhostView {
     uint8_t index = 0;
     uint8_t state = 0;
-    uint8_t flags = 0;  // bit0 frightened
+    uint8_t flags = 0;  // bit0 frightened, bit1 human-controlled
     uint8_t dir = 0;
+    int playerId = -1;
+    int color = 0;
+    std::string name;
     float x = 0.0f;
     float y = 0.0f;
     bool frightened = false;
+    bool human = false;
 };
 
 struct StateView {
@@ -161,6 +174,7 @@ struct EndResult {
     std::string name;
     uint16_t score = 0;
     int color = 0;
+    bool ghost = false;
 };
 
 struct EndView {
@@ -188,7 +202,7 @@ enum NetMsg : uint8_t {
     MSG_LEAVE = 15,
 };
 
-constexpr int kProtocolVersion = 1;
+constexpr int kProtocolVersion = 2;
 constexpr int kDefaultPort = 55545;
 constexpr int kDiscoveryPort = 55546;
 constexpr const char* kDiscoveryMagic = "PACMAN_NEON_DISCOVER_V1";

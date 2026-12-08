@@ -57,7 +57,8 @@ public:
                     float time, float alpha = 1.0f);
     void drawGhost(float x, float y, float radius, int index, uint8_t dir,
                    bool frightened, uint8_t state, float time, bool flash,
-                   float alpha = 1.0f);
+                   float alpha = 1.0f,
+                   SDL_Color bodyOverride = SDL_Color{0, 0, 0, 0});
 
 private:
     SDL_Renderer* r_ = nullptr;

@@ -186,18 +186,30 @@ Game::Game(const std::vector<std::string>& map, Mode mode,
            const std::vector<RosterEntry>& roster, uint32_t seed)
     : maze_(Maze::fromRows(map)), mode_(mode), rng_(seed) {
     pellets_ = maze_.pelletPoints;
-    sharedLives_ = 5;
+    sharedLives_ = mode_ == Mode::GhostTag ? 3 : 5;
+    const bool tag = mode_ == Mode::GhostTag;
     int spawnIndex = 0;
-    for (const RosterEntry& entry : roster) {
-        IVec spawn = maze_.playerSpawns[spawnIndex % maze_.playerSpawns.size()];
-        ++spawnIndex;
+    int ghostSpawnIndex = 0;
+    for (size_t i = 0; i < roster.size(); ++i) {
+        const RosterEntry& entry = roster[i];
+        const bool ghostRole = tag && i > 0;
+        IVec spawn;
+        if (ghostRole) {
+            spawn = maze_.ghostSpawns[ghostSpawnIndex % maze_.ghostSpawns.size()];
+            ++ghostSpawnIndex;
+        } else {
+            spawn = maze_.playerSpawns[spawnIndex % maze_.playerSpawns.size()];
+            ++spawnIndex;
+        }
         Player player;
         player.id = entry.id;
         player.name = entry.name;
         player.color = entry.color;
         player.spawnX = spawn.x;
         player.spawnY = spawn.y;
-        player.lives = mode_ == Mode::Competitive ? 3 : sharedLives_;
+        player.isGhost = ghostRole;
+        player.lives = ghostRole ? 0
+                                 : (mode_ == Mode::Competitive ? 3 : sharedLives_);
         player.score = 0;
         player.alive = true;
         player.reset(1.5f);
@@ -211,6 +223,27 @@ Game::Game(const std::vector<std::string>& map, Mode mode,
 
 void Game::spawnGhosts() {
     ghosts_.clear();
+    if (mode_ == Mode::GhostTag) {
+        int index = 0;
+        for (const Player& player : players_) {
+            if (!player.isGhost) continue;
+            IVec spawn = maze_.ghostSpawns[index % maze_.ghostSpawns.size()];
+            Ghost ghost;
+            ghost.index = index;
+            ghost.color = player.color;
+            ghost.spawnX = spawn.x;
+            ghost.spawnY = spawn.y;
+            ghost.playerId = player.id;
+            ghost.human = true;
+            ghost.mover.tx = spawn.x;
+            ghost.mover.ty = spawn.y;
+            ghost.state = GHOST_WAITING;
+            ghost.timer = 0.5f + index * 0.55f;
+            ghosts_.push_back(ghost);
+            ++index;
+        }
+        return;
+    }
     int count = std::min<int>(4, static_cast<int>(maze_.ghostSpawns.size()));
     for (int i = 0; i < count; ++i) {
         IVec spawn = maze_.ghostSpawns[i];
@@ -235,7 +268,9 @@ void Game::resetGhosts() {
         ghost.mover.progress = 0.0f;
         ghost.state = GHOST_WAITING;
         ghost.frightened = false;
-        ghost.timer = 0.6f + ghost.index * 1.8f;
+        ghost.queued = Dir::None;
+        ghost.timer = ghost.human ? 0.5f + ghost.index * 0.55f
+                                  : 0.6f + ghost.index * 1.8f;
     }
     frightenedTimer_ = 0.0f;
     ghostCombo_ = 0;
@@ -255,7 +290,24 @@ void Game::setPhase(int index) {
 void Game::setInput(int playerId, Dir direction) {
     if (direction == Dir::None) return;
     Player* player = playerById(playerId);
-    if (!player || !player->alive) return;
+    if (!player) return;
+    if (mode_ == Mode::GhostTag && player->isGhost) {
+        Ghost* ghost = ghostByPlayer(playerId);
+        if (!ghost || ghost->state != GHOST_ACTIVE) return;
+        Mover& mover = ghost->mover;
+        if (mover.progress > 1e-5f && direction == opposite(mover.dir)) {
+            mover.tx += dirX(mover.dir);
+            mover.ty += dirY(mover.dir);
+            mover.tx = maze_.wrapX(mover.ty, mover.tx);
+            mover.progress = 1.0f - mover.progress;
+            mover.dir = direction;
+            ghost->queued = direction;
+            return;
+        }
+        ghost->queued = direction;
+        return;
+    }
+    if (!player->alive) return;
     Mover& mover = player->mover;
     if (mover.progress > 1e-5f && direction == opposite(mover.dir)) {
         mover.tx += dirX(mover.dir);
@@ -275,13 +327,44 @@ Player* Game::playerById(int id) {
     return nullptr;
 }
 
+Ghost* Game::ghostByPlayer(int id) {
+    for (Ghost& ghost : ghosts_)
+        if (ghost.human && ghost.playerId == id) return &ghost;
+    return nullptr;
+}
+
 void Game::removePlayer(int id) {
+    bool wasPacman = false;
+    for (const Player& player : players_) {
+        if (player.id == id) {
+            wasPacman = !player.isGhost;
+            break;
+        }
+    }
     players_.erase(std::remove_if(players_.begin(), players_.end(),
                                   [id](const Player& p) { return p.id == id; }),
                    players_.end());
+    ghosts_.erase(std::remove_if(ghosts_.begin(), ghosts_.end(),
+                                 [id](const Ghost& g) {
+                                     return g.human && g.playerId == id;
+                                 }),
+                  ghosts_.end());
     if (status_ != GameStatus::Playing) return;
     if (players_.empty()) {
         finish("");
+    } else if (mode_ == Mode::GhostTag) {
+        if (wasPacman) {
+            finish("");
+            return;
+        }
+        bool ghostsLeft = !ghosts_.empty();
+        if (!ghostsLeft) {
+            for (const Player& player : players_)
+                if (!player.isGhost) {
+                    finish(player.name);
+                    return;
+                }
+        }
     } else if (mode_ == Mode::Competitive) {
         int alive = 0;
         Player* last = nullptr;
@@ -346,11 +429,33 @@ void Game::advance(Mover& mover, float distance,
 void Game::movePlayers(float dt) {
     const float speed = 7.8f;
     for (Player& player : players_) {
-        if (!player.alive) continue;
+        if (!player.alive || player.isGhost) continue;
         advance(player.mover, speed * dt, [this, &player](Mover&) {
             return choosePacman(player);
         });
     }
+}
+
+bool Game::chooseHumanGhost(Ghost& ghost) {
+    Mover& mover = ghost.mover;
+    if (ghost.queued != Dir::None) {
+        IVec next = maze_.wrapped(mover.tx + dirX(ghost.queued),
+                                  mover.ty + dirY(ghost.queued));
+        if (maze_.walkable(next.x, next.y, true) &&
+            maze_.at(next.x, next.y) != '-')
+            mover.dir = ghost.queued;
+    }
+    if (mover.moving()) {
+        IVec next = maze_.wrapped(mover.tx + dirX(mover.dir),
+                                  mover.ty + dirY(mover.dir));
+        if (!maze_.walkable(next.x, next.y, true) ||
+            maze_.at(next.x, next.y) == '-') {
+            mover.dir = Dir::None;
+            return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 bool Game::choosePacman(Player& player) {
@@ -523,6 +628,13 @@ void Game::moveGhosts(float dt) {
             }
             continue;
         }
+        if (ghost.human && ghost.state == GHOST_ACTIVE) {
+            float speed = ghost.frightened ? 5.4f : ghostSpeed_;
+            advance(ghost.mover, speed * dt, [this, &ghost](Mover&) {
+                return chooseHumanGhost(ghost);
+            });
+            continue;
+        }
         float speed = ghostSpeed_;
         if (ghost.state == GHOST_EATEN) speed = 13.0f;
         else if (ghost.frightened) speed = 5.4f;
@@ -535,7 +647,7 @@ void Game::moveGhosts(float dt) {
 
 void Game::checkCollisions() {
     for (Player& player : players_) {
-        if (!player.alive || player.invuln > 0.0f) continue;
+        if (player.isGhost || !player.alive || player.invuln > 0.0f) continue;
         Vec2 pp = player.mover.position();
         for (Ghost& ghost : ghosts_) {
             if (ghost.state == GHOST_WAITING || ghost.state == GHOST_EATEN)
@@ -554,7 +666,14 @@ void Game::checkCollisions() {
                 emit(EVENT_GHOST, ghost.mover.tx, ghost.mover.ty,
                      static_cast<uint16_t>(points), player.id);
             } else {
-                killPlayer(player);
+                if (ghost.human && ghost.playerId >= 0) {
+                    Player* catcher = playerById(ghost.playerId);
+                    if (catcher) {
+                        catcher->score = static_cast<uint16_t>(
+                            std::min<int>(65535, catcher->score + 300));
+                    }
+                }
+                killPlayer(player, &ghost);
                 break;
             }
         }
@@ -562,10 +681,11 @@ void Game::checkCollisions() {
     }
 }
 
-void Game::killPlayer(Player& player) {
+void Game::killPlayer(Player& player, Ghost* catcher) {
+    (void)catcher;
     if (player.invuln > 0.0f || !player.alive) return;
     emit(EVENT_DEATH, player.mover.tx, player.mover.ty, 0, player.id);
-    if (mode_ == Mode::Coop) {
+    if (mode_ == Mode::Coop || mode_ == Mode::GhostTag) {
         if (sharedLives_ > 0) --sharedLives_;
         if (sharedLives_ <= 0) {
             finish("");
@@ -596,6 +716,16 @@ void Game::killPlayer(Player& player) {
 }
 
 void Game::levelProgress() {
+    if (mode_ == Mode::GhostTag) {
+        for (const Player& player : players_) {
+            if (!player.isGhost) {
+                finish(player.name);
+                return;
+            }
+        }
+        finish("");
+        return;
+    }
     if (mode_ == Mode::Competitive) {
         Player* winner = nullptr;
         for (Player& player : players_) {
@@ -649,14 +779,17 @@ StateView Game::snapshot() {
         view.color = player.color;
         view.name = player.name;
         view.score = player.score;
-        view.lives = mode_ == Mode::Coop ? static_cast<uint8_t>(sharedLives_)
-                                         : player.lives;
+        view.lives = (mode_ == Mode::Coop || mode_ == Mode::GhostTag)
+                         ? static_cast<uint8_t>(sharedLives_)
+                         : player.lives;
         view.alive = player.alive;
+        view.ghost = player.isGhost;
         view.dir = static_cast<uint8_t>(player.mover.dir);
         Vec2 pos = player.mover.position();
         view.x = pos.x;
         view.y = pos.y;
-        view.flags = (view.alive ? 1 : 0) | (player.invuln > 0.0f ? 2 : 0);
+        view.flags = (view.alive ? 1 : 0) | (player.invuln > 0.0f ? 2 : 0) |
+                     (player.isGhost ? 4 : 0);
         state.players.push_back(view);
     }
     for (const Ghost& ghost : ghosts_) {
@@ -665,10 +798,17 @@ StateView Game::snapshot() {
         view.state = ghost.state;
         view.frightened = ghost.frightened;
         view.dir = static_cast<uint8_t>(ghost.mover.dir);
+        view.human = ghost.human;
+        view.playerId = ghost.playerId;
+        view.color = ghost.color;
+        if (ghost.human) {
+            Player* owner = playerById(ghost.playerId);
+            if (owner) view.name = owner->name;
+        }
         Vec2 pos = ghost.mover.position();
         view.x = pos.x;
         view.y = pos.y;
-        view.flags = ghost.frightened ? 1 : 0;
+        view.flags = (ghost.frightened ? 1 : 0) | (ghost.human ? 2 : 0);
         state.ghosts.push_back(view);
     }
     state.pellets.clear();

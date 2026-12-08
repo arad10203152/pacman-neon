@@ -64,6 +64,7 @@ struct Player {
     Mover mover;
     Dir queued = Dir::None;
     float invuln = 0.0f;
+    bool isGhost = false;
 
     void reset(float invulnSeconds);
 };
@@ -73,7 +74,10 @@ struct Ghost {
     int color = 0;
     int spawnX = 0;
     int spawnY = 0;
+    int playerId = -1;
+    bool human = false;
     Mover mover;
+    Dir queued = Dir::None;
     uint8_t state = GHOST_WAITING;
     bool frightened = false;
     float timer = 0.0f;
@@ -121,6 +125,7 @@ private:
     int ghostCombo_ = 0;
 
     Player* playerById(int id);
+    Ghost* ghostByPlayer(int id);
     void spawnGhosts();
     void resetGhosts();
     void resetPlayers(float invuln);
@@ -129,10 +134,11 @@ private:
     void movePlayers(float dt);
     void moveGhosts(float dt);
     bool choosePacman(Player& player);
+    bool chooseHumanGhost(Ghost& ghost);
     void chooseGhost(Ghost& ghost);
     void eatAt(Player& player, int x, int y);
     void checkCollisions();
-    void killPlayer(Player& player);
+    void killPlayer(Player& player, Ghost* catcher = nullptr);
     void levelProgress();
     void finish(const std::string& winner);
     IVec ghostTarget(const Ghost& ghost) const;

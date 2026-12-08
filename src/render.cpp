@@ -645,8 +645,8 @@ void Renderer::drawPacman(float x, float y, float radius, uint8_t dir, SDL_Color
 
 void Renderer::drawGhost(float x, float y, float radius, int index, uint8_t dir,
                          bool frightened, uint8_t state, float time, bool flash,
-                         float alpha) {
-    SDL_Color body = ghostColor(index);
+                         float alpha, SDL_Color bodyOverride) {
+    SDL_Color body = bodyOverride.a != 0 ? bodyOverride : ghostColor(index);
     if (frightened) body = flash ? rgba(245, 248, 255, 255) : rgba(43, 76, 235, 255);
     body.a = static_cast<Uint8>(std::clamp(static_cast<int>(255 * alpha), 0, 255));
     bool eaten = state == GHOST_EATEN;
